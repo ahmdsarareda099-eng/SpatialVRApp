@@ -20,6 +20,8 @@ data class HandState(
     val cursorY: Float = 0.5f,
     val isPinching: Boolean = false,
     val landmarks: List<Pair<Float, Float>> = emptyList(),
+    val frameW: Int = 640,
+    val frameH: Int = 480,
     val statusText: String = "Searching"
 )
 
@@ -32,6 +34,8 @@ class HandTracker(
     private var smoothX = 0.5f
     private var smoothY = 0.5f
     private var isPinching = false
+    @Volatile private var lastFrameW = 640
+    @Volatile private var lastFrameH = 480
 
     init {
         try {
@@ -41,20 +45,18 @@ class HandTracker(
                 .build()
             val options = HandLandmarker.HandLandmarkerOptions.builder()
                 .setBaseOptions(baseOptions)
-                .setMinHandDetectionConfidence(0.5f)
-                .setMinHandPresenceConfidence(0.5f)
-                .setMinTrackingConfidence(0.5f)
+                .setMinHandDetectionConfidence(0.45f)
+                .setMinHandPresenceConfidence(0.45f)
+                .setMinTrackingConfidence(0.45f)
                 .setNumHands(1)
                 .setRunningMode(RunningMode.LIVE_STREAM)
                 .setResultListener(this::handleResult)
-                .setErrorListener { e ->
-                    Log.e("HandTracker", "MediaPipe error", e)
-                }
+                .setErrorListener { e -> Log.e("HandTracker", "MediaPipe error", e) }
                 .build()
             handLandmarker = HandLandmarker.createFromOptions(context, options)
         } catch (e: Exception) {
             Log.e("HandTracker", "Init failed", e)
-            onResult(HandState(statusText = "InitErr: ${e.message}"))
+            onResult(HandState(statusText = "InitErr"))
         }
     }
 
@@ -79,6 +81,8 @@ class HandTracker(
                 rawBitmap, 0, 0, rawBitmap.width, rawBitmap.height, matrix, true
             )
             if (rotated !== rawBitmap) rawBitmap.recycle()
+            lastFrameW = rotated.width
+            lastFrameH = rotated.height
             val mpImage = BitmapImageBuilder(rotated).build()
             landmarker.detectAsync(mpImage, SystemClock.uptimeMillis())
         } catch (e: Exception) {
@@ -92,7 +96,12 @@ class HandTracker(
         val hands = result.landmarks()
         if (hands.isEmpty()) {
             isPinching = false
-            onResult(HandState(detected = false, cursorX = smoothX, cursorY = smoothY, statusText = "No hand"))
+            onResult(
+                HandState(
+                    detected = false, cursorX = smoothX, cursorY = smoothY,
+                    frameW = lastFrameW, frameH = lastFrameH, statusText = "No hand"
+                )
+            )
             return
         }
         val lm = hands[0]
@@ -105,29 +114,28 @@ class HandTracker(
         val pinchDist = hypot(thumbTip.x() - indexTip.x(), thumbTip.y() - indexTip.y())
         val pinchRatio = pinchDist / handSize
 
-        isPinching = if (isPinching) pinchRatio < 0.42f else pinchRatio < 0.28f
+        isPinching = if (isPinching) pinchRatio < 0.44f else pinchRatio < 0.30f
 
-        val alpha = if (isPinching) 0.28f else 0.42f
+        val alpha = if (isPinching) 0.32f else 0.48f
         smoothX += (indexTip.x() - smoothX) * alpha
         smoothY += (indexTip.y() - smoothY) * alpha
 
-        val points = lm.map { Pair(it.x(), it.y()) }
         onResult(
             HandState(
                 detected = true,
                 cursorX = smoothX.coerceIn(0f, 1f),
                 cursorY = smoothY.coerceIn(0f, 1f),
                 isPinching = isPinching,
-                landmarks = points,
+                landmarks = lm.map { Pair(it.x(), it.y()) },
+                frameW = lastFrameW,
+                frameH = lastFrameH,
                 statusText = if (isPinching) "PINCH" else "TRACKING"
             )
         )
     }
 
     fun close() {
-        try {
-            handLandmarker?.close()
-        } catch (_: Exception) {}
+        try { handLandmarker?.close() } catch (_: Exception) {}
         handLandmarker = null
     }
 }

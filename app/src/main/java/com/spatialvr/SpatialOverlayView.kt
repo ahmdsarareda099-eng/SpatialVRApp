@@ -5,17 +5,18 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.view.View
+import kotlin.math.max
 
 class SpatialOverlayView(context: Context) : View(context) {
     private var state = HandState()
 
     private val bonePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.argb(170, 56, 189, 248)
+        color = Color.argb(180, 56, 189, 248)
         strokeWidth = 4f
         style = Paint.Style.STROKE
     }
     private val jointPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.argb(220, 224, 242, 254)
+        color = Color.argb(230, 224, 242, 254)
         style = Paint.Style.FILL
     }
     private val cursorRing = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -24,7 +25,7 @@ class SpatialOverlayView(context: Context) : View(context) {
         style = Paint.Style.STROKE
     }
     private val cursorFill = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.argb(180, 56, 189, 248)
+        color = Color.argb(190, 56, 189, 248)
         style = Paint.Style.FILL
     }
 
@@ -37,6 +38,19 @@ class SpatialOverlayView(context: Context) : View(context) {
         0 to 17
     )
 
+    fun mapToView(nx: Float, ny: Float, frameW: Int, frameH: Int, viewW: Int, viewH: Int): Pair<Float, Float> {
+        val fw = frameW.coerceAtLeast(1).toFloat()
+        val fh = frameH.coerceAtLeast(1).toFloat()
+        val vw = viewW.coerceAtLeast(1).toFloat()
+        val vh = viewH.coerceAtLeast(1).toFloat()
+        val scale = max(vw / fw, vh / fh)
+        val scaledW = fw * scale
+        val scaledH = fh * scale
+        val offsetX = (vw - scaledW) * 0.5f
+        val offsetY = (vh - scaledH) * 0.5f
+        return Pair(nx * scaledW + offsetX, ny * scaledH + offsetY)
+    }
+
     fun updateState(newState: HandState) {
         state = newState
         postInvalidateOnAnimation()
@@ -48,30 +62,26 @@ class SpatialOverlayView(context: Context) : View(context) {
 
         val pts = state.landmarks
         if (pts.size >= 21) {
+            val mapped = pts.map { mapToView(it.first, it.second, state.frameW, state.frameH, width, height) }
             for ((a, b) in connections) {
-                canvas.drawLine(
-                    pts[a].first * width, pts[a].second * height,
-                    pts[b].first * width, pts[b].second * height,
-                    bonePaint
-                )
+                canvas.drawLine(mapped[a].first, mapped[a].second, mapped[b].first, mapped[b].second, bonePaint)
             }
-            for ((x, y) in pts) {
-                canvas.drawCircle(x * width, y * height, 5f, jointPaint)
+            for ((x, y) in mapped) {
+                canvas.drawCircle(x, y, 5f, jointPaint)
             }
         }
 
-        val cx = state.cursorX * width
-        val cy = state.cursorY * height
+        val (cx, cy) = mapToView(state.cursorX, state.cursorY, state.frameW, state.frameH, width, height)
         if (state.isPinching) {
-            cursorFill.color = Color.argb(230, 34, 197, 94)
-            cursorRing.color = Color.argb(255, 134, 239, 172)
-            canvas.drawCircle(cx, cy, 18f, cursorFill)
-            canvas.drawCircle(cx, cy, 28f, cursorRing)
+            cursorFill.color = Color.argb(235, 34, 197, 94)
+            cursorRing.color = Color.argb(255, 187, 247, 208)
+            canvas.drawCircle(cx, cy, 16f, cursorFill)
+            canvas.drawCircle(cx, cy, 26f, cursorRing)
         } else {
-            cursorFill.color = Color.argb(170, 56, 189, 248)
+            cursorFill.color = Color.argb(180, 56, 189, 248)
             cursorRing.color = Color.WHITE
-            canvas.drawCircle(cx, cy, 10f, cursorFill)
-            canvas.drawCircle(cx, cy, 20f, cursorRing)
+            canvas.drawCircle(cx, cy, 9f, cursorFill)
+            canvas.drawCircle(cx, cy, 19f, cursorRing)
         }
     }
 }
