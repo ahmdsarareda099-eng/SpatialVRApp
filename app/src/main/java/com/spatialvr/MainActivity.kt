@@ -4,6 +4,7 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.content.pm.PackageManager
 import android.graphics.Color
+import android.graphics.Outline
 import android.graphics.drawable.GradientDrawable
 import android.hardware.Sensor
 import android.hardware.SensorEvent
@@ -16,12 +17,12 @@ import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
+import android.view.ViewOutlineProvider
 import android.view.WindowManager
 import android.webkit.WebChromeClient
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
-import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
@@ -40,18 +41,27 @@ import androidx.core.view.WindowInsetsControllerCompat
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 
+data class SpatialWin(
+    val id: String,
+    val title: String,
+    val root: LinearLayout,
+    val titleBar: LinearLayout,
+    val webView: WebView,
+    var anchorX: Float,
+    var anchorY: Float,
+    var scale: Float = 1f,
+    val hitButtons: MutableList<View> = mutableListOf()
+)
+
 class MainActivity : AppCompatActivity(), SensorEventListener {
 
     private lateinit var rootLayout: FrameLayout
     private lateinit var previewView: PreviewView
     private lateinit var vrBgView: View
-    private lateinit var spatialContainer: FrameLayout
-    private lateinit var floatingWindow: LinearLayout
-    private lateinit var windowTitleBar: LinearLayout
-    private lateinit var windowTitleText: TextView
-    private lateinit var webView: WebView
+    private lateinit var spatialLayer: FrameLayout
     private lateinit var dockLayout: LinearLayout
     private lateinit var statusHud: TextView
+    private lateinit var btnLock: TextView
     private lateinit var overlayView: SpatialOverlayView
 
     private lateinit var cameraExecutor: ExecutorService
@@ -59,26 +69,30 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     private lateinit var sensorManager: SensorManager
     private var rotSensor: Sensor? = null
 
+    private val windows = mutableListOf<SpatialWin>()
+    private val globalButtons = mutableListOf<View>()
+
     private var passthroughEnabled = true
     private var useFrontCamera = false
+    private var anchorLocked = false
     private var baseYaw = 0f
     private var basePitch = 0f
     private var hasBaseOrientation = false
     private var headOffsetX = 0f
     private var headOffsetY = 0f
 
-    private var winBaseX = 0f
-    private var winBaseY = 0f
     private var wasPinching = false
-    private var pinchingWeb = false
-    private var draggingWindow = false
+    private var activeDragWin: SpatialWin? = null
+    private var activeWebWin: SpatialWin? = null
     private var dragStartHandX = 0f
     private var dragStartHandY = 0f
-    private var dragStartWinX = 0f
-    private var dragStartWinY = 0f
+    private var dragStartAnchorX = 0f
+    private var dragStartAnchorY = 0f
     private var webDownTime = 0L
 
-    private val dockButtons = mutableListOf<View>()
+    private val rotMatrix = FloatArray(9)
+    private val remappedMatrix = FloatArray(9)
+    private val orientAngles = FloatArray(3)
 
     private val camPermLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -87,7 +101,6 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         else Toast.makeText(this, "Camera permission required", Toast.LENGTH_LONG).show()
     }
 
-    @SuppressLint("SetJavaScriptEnabled", "ClickableViewAccessibility")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -112,11 +125,8 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         }
     }
 
-    @SuppressLint("SetJavaScriptEnabled", "ClickableViewAccessibility")
     private fun buildUi() {
-        rootLayout = FrameLayout(this).apply {
-            setBackgroundColor(Color.BLACK)
-        }
+        rootLayout = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
 
         previewView = PreviewView(this).apply {
             scaleType = PreviewView.ScaleType.FILL_CENTER
@@ -126,83 +136,20 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         vrBgView = View(this).apply {
             background = GradientDrawable(
                 GradientDrawable.Orientation.TOP_BOTTOM,
-                intArrayOf(Color.parseColor("#050816"), Color.parseColor("#0F172A"), Color.parseColor("#1E1B4B"))
+                intArrayOf(
+                    Color.parseColor("#020617"),
+                    Color.parseColor("#0F172A"),
+                    Color.parseColor("#1E1B4B")
+                )
             )
             visibility = View.GONE
         }
         rootLayout.addView(vrBgView, matchParent())
 
-        spatialContainer = FrameLayout(this)
-        rootLayout.addView(spatialContainer, matchParent())
+        spatialLayer = FrameLayout(this)
+        rootLayout.addView(spatialLayer, matchParent())
 
-        // Floating WebView Window
-        floatingWindow = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            background = roundedBg("#CC0F172A", "#6638BDF8", 24f, 2)
-            elevation = 16f
-        }
-
-        windowTitleBar = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(12), dp(6), dp(12), dp(6))
-            background = roundedBg("#991E293B", "#33FFFFFF", 20f, 1)
-        }
-
-        windowTitleText = TextView(this).apply {
-            text = "YouTube"
-            setTextColor(Color.WHITE)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-        }
-        val btnBack = miniBtn("<") { if (webView.canGoBack()) webView.goBack() }
-        val btnReload = miniBtn("R") { webView.reload() }
-        windowTitleBar.addView(windowTitleText)
-        windowTitleBar.addView(btnBack)
-        windowTitleBar.addView(btnReload)
-        floatingWindow.addView(windowTitleBar, LinearLayout.LayoutParams(match(), dp(38)))
-
-        webView = WebView(this).apply {
-            settings.javaScriptEnabled = true
-            settings.domStorageEnabled = true
-            settings.mediaPlaybackRequiresUserGesture = false
-            settings.mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
-            settings.userAgentString = settings.userAgentString.replace("; wv", "")
-            webViewClient = WebViewClient()
-            webChromeClient = WebChromeClient()
-            setBackgroundColor(Color.parseColor("#0B1120"))
-            loadUrl("https://m.youtube.com")
-        }
-        floatingWindow.addView(webView, LinearLayout.LayoutParams(match(), 0, 1f))
-
-        val winW = dp(520)
-        val winH = dp(260)
-        val winLp = FrameLayout.LayoutParams(winW, winH, Gravity.CENTER).apply {
-            bottomMargin = dp(28)
-        }
-        spatialContainer.addView(floatingWindow, winLp)
-
-        // Allow touch dragging via title bar as fallback
-        windowTitleBar.setOnTouchListener { _, e ->
-            when (e.action) {
-                MotionEvent.ACTION_DOWN -> {
-                    dragStartHandX = e.rawX
-                    dragStartHandY = e.rawY
-                    dragStartWinX = winBaseX
-                    dragStartWinY = winBaseY
-                    true
-                }
-                MotionEvent.ACTION_MOVE -> {
-                    winBaseX = dragStartWinX + (e.rawX - dragStartHandX)
-                    winBaseY = dragStartWinY + (e.rawY - dragStartHandY)
-                    applyWindowTransform()
-                    true
-                }
-                else -> false
-            }
-        }
-
-        // Top HUD Controls
+        // Top HUD
         val topHud = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -211,137 +158,297 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         statusHud = TextView(this).apply {
             text = "HAND: Searching"
             setTextColor(Color.parseColor("#38BDF8"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            background = roundedBg("#AA0F172A", "#4438BDF8", 14f, 1)
-            setPadding(dp(10), dp(4), dp(10), dp(4))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            background = roundedBg("#BB0F172A", "#6638BDF8", 16f, 2)
+            setPadding(dp(12), dp(5), dp(12), dp(5))
         }
-        val btnBg = hudBtn("VR BG") {
+        val btnBg = pillBtn("VR BG") {
             passthroughEnabled = !passthroughEnabled
             previewView.visibility = if (passthroughEnabled) View.VISIBLE else View.GONE
             vrBgView.visibility = if (passthroughEnabled) View.GONE else View.VISIBLE
         }
-        val btnCam = hudBtn("CAM") {
+        val btnCam = pillBtn("CAM") {
             useFrontCamera = !useFrontCamera
             handTracker.setFrontCamera(useFrontCamera)
             startCamera()
         }
-        val btnReset = hudBtn("CENTER") {
-            hasBaseOrientation = false
-            winBaseX = 0f
-            winBaseY = 0f
-            applyWindowTransform()
+        btnLock = pillBtn("ANCHOR: ON") {
+            anchorLocked = !anchorLocked
+            btnLock.text = if (anchorLocked) "ANCHOR: OFF" else "ANCHOR: ON"
+            if (anchorLocked) {
+                headOffsetX = 0f
+                headOffsetY = 0f
+                updateAllWindowTransforms()
+            } else {
+                hasBaseOrientation = false
+            }
         }
+        val btnReset = pillBtn("CENTER") {
+            hasBaseOrientation = false
+            headOffsetX = 0f
+            headOffsetY = 0f
+            windows.forEachIndexed { idx, w ->
+                w.anchorX = (idx - (windows.size - 1) / 2f) * dp(180)
+                w.anchorY = -dp(18).toFloat()
+                w.scale = 1f
+            }
+            updateAllWindowTransforms()
+        }
+
         topHud.addView(statusHud)
         topHud.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
         topHud.addView(btnBg)
         topHud.addView(btnCam)
+        topHud.addView(btnLock)
         topHud.addView(btnReset)
-        rootLayout.addView(topHud, FrameLayout.LayoutParams(match(), ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP))
+        rootLayout.addView(topHud, FrameLayout.LayoutParams(match(), wrap(), Gravity.TOP))
 
-        // Floating App Dock (levshft style)
+        globalButtons.addAll(listOf(btnBg, btnCam, btnLock, btnReset))
+
+        // Floating Dock
         dockLayout = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
-            background = roundedBg("#BB0F172A", "#55FFFFFF", 28f, 1)
+            background = roundedBg("#D00B1120", "#66FFFFFF", 28f, 2)
             setPadding(dp(10), dp(6), dp(10), dp(6))
+            elevation = 24f
         }
         val apps = listOf(
-            "YT" to ("YouTube" to "https://m.youtube.com"),
-            "G" to ("Google" to "https://www.google.com"),
-            "GPT" to ("ChatGPT" to "https://chatgpt.com"),
-            "GEM" to ("Gemini" to "https://gemini.google.com"),
-            "WA" to ("WhatsApp" to "https://web.whatsapp.com"),
-            "TT" to ("TikTok" to "https://www.tiktok.com"),
-            "IG" to ("Instagram" to "https://www.instagram.com")
+            Triple("YT", "YouTube", "https://m.youtube.com"),
+            Triple("G", "Google", "https://www.google.com"),
+            Triple("GPT", "ChatGPT", "https://chatgpt.com"),
+            Triple("GEM", "Gemini", "https://gemini.google.com"),
+            Triple("WA", "WhatsApp", "https://web.whatsapp.com"),
+            Triple("TT", "TikTok", "https://www.tiktok.com"),
+            Triple("IG", "Instagram", "https://www.instagram.com")
         )
-        apps.forEach { (label, pair) ->
-            val b = Button(this).apply {
-                text = label
-                isAllCaps = false
+        apps.forEach { (short, title, url) ->
+            val btn = TextView(this).apply {
+                text = short
+                gravity = Gravity.CENTER
                 setTextColor(Color.WHITE)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-                background = roundedBg("#CC1E293B", "#6638BDF8", 18f, 1)
-                setPadding(dp(8), 0, dp(8), 0)
-                setOnClickListener {
-                    windowTitleText.text = pair.first
-                    webView.loadUrl(pair.second)
-                }
+                background = roundedBg("#CC1E293B", "#8838BDF8", 18f, 1)
+                setOnClickListener { openOrFocusWindow(short, title, url) }
             }
-            val lp = LinearLayout.LayoutParams(dp(50), dp(36)).apply {
+            val lp = LinearLayout.LayoutParams(dp(48), dp(34)).apply {
                 marginStart = dp(4)
                 marginEnd = dp(4)
             }
-            dockLayout.addView(b, lp)
-            dockButtons.add(b)
+            dockLayout.addView(btn, lp)
+            globalButtons.add(btn)
         }
-        dockButtons.add(btnBg)
-        dockButtons.add(btnCam)
-        dockButtons.add(btnReset)
-
-        val dockLp = FrameLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT,
-            ViewGroup.LayoutParams.WRAP_CONTENT,
-            Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
-        ).apply { bottomMargin = dp(10) }
-        spatialContainer.addView(dockLayout, dockLp)
+        rootLayout.addView(
+            dockLayout,
+            FrameLayout.LayoutParams(wrap(), wrap(), Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply {
+                bottomMargin = dp(10)
+            }
+        )
 
         overlayView = SpatialOverlayView(this)
         rootLayout.addView(overlayView, matchParent())
 
         setContentView(rootLayout)
+
+        // Open default YouTube window cleanly
+        openOrFocusWindow("YT", "YouTube", "https://m.youtube.com")
+    }
+
+    @SuppressLint("SetJavaScriptEnabled", "ClickableViewAccessibility")
+    private fun openOrFocusWindow(id: String, title: String, url: String) {
+        val existing = windows.firstOrNull { it.id == id }
+        if (existing != null) {
+            existing.root.bringToFront()
+            return
+        }
+        if (windows.size >= 3) {
+            val oldest = windows.removeAt(0)
+            spatialLayer.removeView(oldest.root)
+            oldest.webView.destroy()
+        }
+
+        val radius = dp(18).toFloat()
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = roundedBg("#E60F172A", "#8838BDF8", 18f, 2)
+            elevation = 14f
+            clipToOutline = true
+            outlineProvider = object : ViewOutlineProvider() {
+                override fun getOutline(view: View, outline: Outline) {
+                    outline.setRoundRect(0, 0, view.width, view.height, radius)
+                }
+            }
+        }
+
+        val bar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(Color.parseColor("#CC1E293B"))
+            setPadding(dp(10), dp(4), dp(8), dp(4))
+        }
+        val titleTv = TextView(this).apply {
+            text = title
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            layoutParams = LinearLayout.LayoutParams(0, wrap(), 1f)
+        }
+
+        val web = WebView(this).apply {
+            settings.javaScriptEnabled = true
+            settings.domStorageEnabled = true
+            settings.useWideViewPort = true
+            settings.loadWithOverviewMode = true
+            settings.builtInZoomControls = false
+            settings.displayZoomControls = false
+            settings.mediaPlaybackRequiresUserGesture = false
+            settings.mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+            settings.userAgentString = settings.userAgentString.replace("; wv", "")
+            webViewClient = WebViewClient()
+            webChromeClient = WebChromeClient()
+            setBackgroundColor(Color.parseColor("#0B1120"))
+            loadUrl(url)
+        }
+
+        val offsetIdx = windows.size
+        val startX = when (offsetIdx) {
+            0 -> 0f
+            1 -> dp(210).toFloat()
+            else -> -dp(210).toFloat()
+        }
+        val win = SpatialWin(
+            id = id,
+            title = title,
+            root = container,
+            titleBar = bar,
+            webView = web,
+            anchorX = startX,
+            anchorY = -dp(18).toFloat()
+        )
+
+        val btnBack = iconBtn("<") { if (web.canGoBack()) web.goBack() }
+        val btnReload = iconBtn("R") { web.reload() }
+        val btnMinus = iconBtn("-") {
+            win.scale = (win.scale - 0.12f).coerceIn(0.65f, 1.45f)
+            applyTransform(win)
+        }
+        val btnPlus = iconBtn("+") {
+            win.scale = (win.scale + 0.12f).coerceIn(0.65f, 1.45f)
+            applyTransform(win)
+        }
+        val btnClose = iconBtn("X") {
+            windows.remove(win)
+            spatialLayer.removeView(win.root)
+            win.webView.destroy()
+        }
+
+        bar.addView(titleTv)
+        bar.addView(btnBack)
+        bar.addView(btnReload)
+        bar.addView(btnMinus)
+        bar.addView(btnPlus)
+        bar.addView(btnClose)
+        win.hitButtons.addAll(listOf(btnBack, btnReload, btnMinus, btnPlus, btnClose))
+
+        container.addView(bar, LinearLayout.LayoutParams(match(), dp(36)))
+        container.addView(web, LinearLayout.LayoutParams(match(), 0, 1f))
+
+        bar.setOnTouchListener { _, e ->
+            when (e.action) {
+                MotionEvent.ACTION_DOWN -> {
+                    container.bringToFront()
+                    dragStartHandX = e.rawX
+                    dragStartHandY = e.rawY
+                    dragStartAnchorX = win.anchorX
+                    dragStartAnchorY = win.anchorY
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    win.anchorX = dragStartAnchorX + (e.rawX - dragStartHandX)
+                    win.anchorY = dragStartAnchorY + (e.rawY - dragStartHandY)
+                    applyTransform(win)
+                    true
+                }
+                else -> false
+            }
+        }
+
+        val lp = FrameLayout.LayoutParams(dp(440), dp(245), Gravity.CENTER)
+        spatialLayer.addView(container, lp)
+        windows.add(win)
+        applyTransform(win)
     }
 
     private fun onHandUpdate(state: HandState) {
         statusHud.text = "HAND: ${state.statusText}"
         overlayView.updateState(state)
 
-        val screenX = state.cursorX * rootLayout.width
-        val screenY = state.cursorY * rootLayout.height
+        val w = rootLayout.width
+        val h = rootLayout.height
+        if (w == 0 || h == 0) return
+
+        val (screenX, screenY) = overlayView.mapToView(
+            state.cursorX, state.cursorY, state.frameW, state.frameH, w, h
+        )
         val pinching = state.isPinching
 
         if (state.detected && pinching && !wasPinching) {
-            // Check dock/HUD buttons first
-            val hitBtn = dockButtons.firstOrNull { isPointInView(screenX, screenY, it) }
-            if (hitBtn != null) {
-                hitBtn.performClick()
-            } else if (isPointInView(screenX, screenY, windowTitleBar)) {
-                draggingWindow = true
-                dragStartHandX = screenX
-                dragStartHandY = screenY
-                dragStartWinX = winBaseX
-                dragStartWinY = winBaseY
-            } else if (isPointInView(screenX, screenY, webView)) {
-                pinchingWeb = true
-                webDownTime = SystemClock.uptimeMillis()
-                dispatchToWeb(screenX, screenY, MotionEvent.ACTION_DOWN)
+            val topHitGlobal = globalButtons.firstOrNull { isPointInView(screenX, screenY, it) }
+            if (topHitGlobal != null) {
+                topHitGlobal.performClick()
+            } else {
+                // Check topmost windows first (reverse order)
+                for (win in windows.asReversed()) {
+                    val winBtn = win.hitButtons.firstOrNull { isPointInView(screenX, screenY, it) }
+                    if (winBtn != null) {
+                        win.root.bringToFront()
+                        winBtn.performClick()
+                        break
+                    } else if (isPointInView(screenX, screenY, win.titleBar)) {
+                        win.root.bringToFront()
+                        activeDragWin = win
+                        dragStartHandX = screenX
+                        dragStartHandY = screenY
+                        dragStartAnchorX = win.anchorX
+                        dragStartAnchorY = win.anchorY
+                        break
+                    } else if (isPointInView(screenX, screenY, win.webView)) {
+                        win.root.bringToFront()
+                        activeWebWin = win
+                        webDownTime = SystemClock.uptimeMillis()
+                        dispatchToWeb(win.webView, screenX, screenY, MotionEvent.ACTION_DOWN)
+                        break
+                    }
+                }
             }
         } else if (state.detected && pinching && wasPinching) {
-            if (draggingWindow) {
-                winBaseX = dragStartWinX + (screenX - dragStartHandX)
-                winBaseY = dragStartWinY + (screenY - dragStartHandY)
-                applyWindowTransform()
-            } else if (pinchingWeb) {
-                dispatchToWeb(screenX, screenY, MotionEvent.ACTION_MOVE)
+            activeDragWin?.let { win ->
+                win.anchorX = dragStartAnchorX + (screenX - dragStartHandX)
+                win.anchorY = dragStartAnchorY + (screenY - dragStartHandY)
+                applyTransform(win)
+            }
+            activeWebWin?.let { win ->
+                dispatchToWeb(win.webView, screenX, screenY, MotionEvent.ACTION_MOVE)
             }
         } else if (!pinching && wasPinching) {
-            if (pinchingWeb) {
-                dispatchToWeb(screenX, screenY, MotionEvent.ACTION_UP)
+            activeWebWin?.let { win ->
+                dispatchToWeb(win.webView, screenX, screenY, MotionEvent.ACTION_UP)
             }
-            pinchingWeb = false
-            draggingWindow = false
+            activeDragWin = null
+            activeWebWin = null
         }
         wasPinching = pinching
     }
 
-    private fun dispatchToWeb(screenX: Float, screenY: Float, action: Int) {
+    private fun dispatchToWeb(web: WebView, screenX: Float, screenY: Float, action: Int) {
         val loc = IntArray(2)
-        webView.getLocationOnScreen(loc)
-        val localX = (screenX - loc[0]).coerceIn(0f, webView.width.toFloat())
-        val localY = (screenY - loc[1]).coerceIn(0f, webView.height.toFloat())
+        web.getLocationOnScreen(loc)
+        val scaleX = if (web.width > 0) web.rootView.scaleX else 1f
+        val localX = ((screenX - loc[0]) / scaleX).coerceIn(0f, web.width.toFloat())
+        val localY = (screenY - loc[1]).coerceIn(0f, web.height.toFloat())
         val event = MotionEvent.obtain(
             webDownTime, SystemClock.uptimeMillis(), action, localX, localY, 0
         )
-        webView.dispatchTouchEvent(event)
+        web.dispatchTouchEvent(event)
         event.recycle()
     }
 
@@ -349,12 +456,23 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         if (v.visibility != View.VISIBLE) return false
         val loc = IntArray(2)
         v.getLocationOnScreen(loc)
-        return x >= loc[0] && x <= loc[0] + v.width && y >= loc[1] && y <= loc[1] + v.height
+        return x >= loc[0] && x <= loc[0] + v.width * v.scaleX &&
+               y >= loc[1] && y <= loc[1] + v.height * v.scaleY
     }
 
-    private fun applyWindowTransform() {
-        floatingWindow.translationX = winBaseX + headOffsetX
-        floatingWindow.translationY = winBaseY + headOffsetY
+    private fun applyTransform(win: SpatialWin) {
+        val maxX = (rootLayout.width * 0.42f).coerceAtLeast(180f)
+        val maxY = (rootLayout.height * 0.25f).coerceAtLeast(90f)
+        val tx = (win.anchorX + headOffsetX).coerceIn(-maxX, maxX)
+        val ty = (win.anchorY + headOffsetY).coerceIn(-maxY, dp(30).toFloat())
+        win.root.translationX = tx
+        win.root.translationY = ty
+        win.root.scaleX = win.scale
+        win.root.scaleY = win.scale
+    }
+
+    private fun updateAllWindowTransforms() {
+        windows.forEach { applyTransform(it) }
     }
 
     private fun startCamera() {
@@ -380,20 +498,22 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             try {
                 provider.unbindAll()
                 provider.bindToLifecycle(this, selector, preview, analysis)
-            } catch (e: Exception) {
+            } catch (_: Exception) {
                 statusHud.text = "CAM ERR"
             }
         }, ContextCompat.getMainExecutor(this))
     }
 
     override fun onSensorChanged(event: SensorEvent) {
-        if (event.sensor.type != Sensor.TYPE_GAME_ROTATION_VECTOR) return
-        val rotMatrix = FloatArray(9)
-        val orient = FloatArray(3)
+        if (anchorLocked || event.sensor.type != Sensor.TYPE_GAME_ROTATION_VECTOR) return
         SensorManager.getRotationMatrixFromVector(rotMatrix, event.values)
-        SensorManager.getOrientation(rotMatrix, orient)
-        val yaw = orient[0]
-        val pitch = orient[1]
+        // Proper landscape coordinate remap
+        SensorManager.remapCoordinateSystem(
+            rotMatrix, SensorManager.AXIS_Y, SensorManager.AXIS_MINUS_X, remappedMatrix
+        )
+        SensorManager.getOrientation(remappedMatrix, orientAngles)
+        val yaw = orientAngles[0]
+        val pitch = orientAngles[1]
         if (!hasBaseOrientation) {
             baseYaw = yaw
             basePitch = pitch
@@ -401,11 +521,11 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         }
         val dYaw = normalizeAngle(yaw - baseYaw)
         val dPitch = normalizeAngle(pitch - basePitch)
-        val targetX = (-dYaw * 240f).coerceIn(-360f, 360f)
-        val targetY = (dPitch * 200f).coerceIn(-220f, 220f)
-        headOffsetX += (targetX - headOffsetX) * 0.18f
-        headOffsetY += (targetY - headOffsetY) * 0.18f
-        applyWindowTransform()
+        val targetX = (-dYaw * 260f).coerceIn(-380f, 380f)
+        val targetY = (dPitch * 180f).coerceIn(-160f, 120f)
+        headOffsetX += (targetX - headOffsetX) * 0.22f
+        headOffsetY += (targetY - headOffsetY) * 0.22f
+        updateAllWindowTransforms()
     }
 
     private fun normalizeAngle(a: Float): Float {
@@ -419,9 +539,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
 
     override fun onResume() {
         super.onResume()
-        rotSensor?.let {
-            sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME)
-        }
+        rotSensor?.let { sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME) }
     }
 
     override fun onPause() {
@@ -443,24 +561,23 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         }
     }
 
-    private fun miniBtn(txt: String, onClick: () -> Unit): Button = Button(this).apply {
+    private fun iconBtn(txt: String, onClick: () -> Unit): TextView = TextView(this).apply {
         text = txt
+        gravity = Gravity.CENTER
         setTextColor(Color.WHITE)
-        setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-        background = roundedBg("#66334155", "#44FFFFFF", 12f, 1)
-        layoutParams = LinearLayout.LayoutParams(dp(34), dp(26)).apply { marginStart = dp(6) }
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+        background = roundedBg("#88334155", "#55FFFFFF", 10f, 1)
+        layoutParams = LinearLayout.LayoutParams(dp(26), dp(24)).apply { marginStart = dp(4) }
         setOnClickListener { onClick() }
     }
 
-    private fun hudBtn(txt: String, onClick: () -> Unit): Button = Button(this).apply {
+    private fun pillBtn(txt: String, onClick: () -> Unit): TextView = TextView(this).apply {
         text = txt
-        isAllCaps = false
+        gravity = Gravity.CENTER
         setTextColor(Color.WHITE)
         setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-        background = roundedBg("#BB0F172A", "#6638BDF8", 14f, 1)
-        layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(30)).apply {
-            marginStart = dp(6)
-        }
+        background = roundedBg("#CC0F172A", "#6638BDF8", 16f, 1)
+        layoutParams = LinearLayout.LayoutParams(wrap(), dp(30)).apply { marginStart = dp(6) }
         setPadding(dp(10), 0, dp(10), 0)
         setOnClickListener { onClick() }
     }
@@ -474,5 +591,6 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
 
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
     private fun match() = ViewGroup.LayoutParams.MATCH_PARENT
+    private fun wrap() = ViewGroup.LayoutParams.WRAP_CONTENT
     private fun matchParent() = FrameLayout.LayoutParams(match(), match())
 }
